@@ -10,7 +10,15 @@ local isEnabled = true
 
 -- Configurations
 local START_BULLET_FN = "/Game/Items/Assets/BP_PlayerBullet.BP_PlayerBullet_C:F_StartBullet"
-local ENEMY_CLASS = "BP_Enemy_C"
+-- Target classes for the aimbot: includes normal enemies, boss weak points, and train sections
+local TARGET_CLASSES = {
+    "BP_Enemy_C",
+    "BP_BossPoint_C",
+    "BP_CrypticTrain_Section_Loco_C",
+    "BP_CrypticTrain_Section_Cart_C",
+    "BP_CrypticTrain_Section_Loco",
+    "BP_CrypticTrain_Section_Cart"
+}
 local PLAYER_GUN_Z_OFFSET = 75.0      -- Estimated vertical height of player's gun/camera above feet
 local MAX_FOV_ANGLE = 25.0            -- Maximum angle (degrees) from crosshair to target an enemy
 
@@ -22,7 +30,9 @@ local IGNORE_LIST = {
 
 -- List of class name substrings to skip head/bone targeting and shoot exactly at their center
 local FORCE_CENTER_AIM_LIST = {
-    "TrainingTarget"
+    "TrainingTarget",
+    "BP_BossPoint",
+    "BP_CrypticTrain_Section"
 }
 
 -- Log helper
@@ -141,41 +151,90 @@ local function getEnemyTargetLocation(enemy)
     local loc = nil
     local bone = nil
     
+    local className = enemy:GetClass():GetFName():ToString()
     local forceCenter = false
-    pcall(function()
-        local className = enemy:GetClass():GetFName():ToString()
-        for _, name in ipairs(FORCE_CENTER_AIM_LIST) do
-            if string.find(className, name) then
-                forceCenter = true
-                break
-            end
+    for _, name in ipairs(FORCE_CENTER_AIM_LIST) do
+        if string.find(className, name) then
+            forceCenter = true
+            break
         end
-    end)
+    end
+    
+    local isRaven = string.find(className, "Raven")
+    
+    -- Special rule for Ravens: target their Box collision component directly (since their skeleton doesn't update in flight)
+    if isRaven and not forceCenter then
+        local boxLoc = nil
+        pcall(function()
+            local box = enemy.Box
+            if box and box:IsValid() then
+                boxLoc = box:K2_GetComponentLocation()
+            end
+        end)
+        if boxLoc then
+            return boxLoc, nil
+        end
+    end
     
     -- 1. Try to find the exact Head / Critical Bone location dynamically
     if not forceCenter then
-        pcall(function()
+        local ok, err = pcall(function()
             local mesh = enemy.Mesh
             if mesh and mesh:IsValid() then
                 -- Get the list of critical hit bones the developers defined for this exact enemy type
                 local criticalBones = enemy.hitCriticalBonesHitmarker
                 if criticalBones then
-                    -- Safely iterate over the array up to 5 elements (usually it's just 1 element: the head)
+                    -- 1. Prioritize "head_x" specifically (animated head for flying bosses)
                     for i = 1, 5 do
                         local boneName = criticalBones[i]
                         if not boneName then break end
-                        
-                        local sLoc = mesh:GetSocketLocation(boneName)
-                        -- If valid location is found, we use it
-                        if sLoc and (sLoc.X ~= 0 or sLoc.Y ~= 0) then
-                            loc = sLoc
-                            bone = boneName
-                            break
+                        local nameStr = boneName:ToString()
+                        if string.find(nameStr, "head_x") then
+                            local sLoc = mesh:GetSocketLocation(boneName)
+                            if sLoc and (sLoc.X ~= 0 or sLoc.Y ~= 0) then
+                                loc = sLoc
+                                bone = boneName
+                                break
+                            end
+                        end
+                    end
+                    
+                    -- 2. Prioritize any other bone containing "_x" (like neck_x)
+                    if not loc then
+                        for i = 1, 5 do
+                            local boneName = criticalBones[i]
+                            if not boneName then break end
+                            local nameStr = boneName:ToString()
+                            if string.find(nameStr, "_x") then
+                                local sLoc = mesh:GetSocketLocation(boneName)
+                                if sLoc and (sLoc.X ~= 0 or sLoc.Y ~= 0) then
+                                    loc = sLoc
+                                    bone = boneName
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    
+                    -- 3. Fallback: standard bone lookup (e.g. Head, DEF_Head)
+                    if not loc then
+                        for i = 1, 5 do
+                            local boneName = criticalBones[i]
+                            if not boneName then break end
+                            local sLoc = mesh:GetSocketLocation(boneName)
+                            if sLoc and (sLoc.X ~= 0 or sLoc.Y ~= 0) then
+                                loc = sLoc
+                                bone = boneName
+                                break
+                            end
                         end
                     end
                 end
             end
         end)
+        if not ok and isVulture then
+            log("[DIAG VULTURE] Error in socket location lookup: " .. tostring(err))
+        end
     end
     
     if loc then return loc, bone end
@@ -213,62 +272,125 @@ end
 -- ============================================================================
 -- Target Selector: FOV Aimbot Filter
 -- ============================================================================
--- Scans all alive enemies and returns the one closest to the player's crosshair.
+-- Scans all alive/active targets and returns the one closest to the player's crosshair.
 -- ============================================================================
+local cachedByClass = {}
+local currentClassIndex = 1
+
+local targetClasses = {
+    "BP_Enemy_C",
+    "BP_BossPoint_C",
+    "BP_CrypticTrain_Section_Loco_C",
+    "BP_CrypticTrain_Section_Cart_C",
+    "BP_CrypticTrain_Section_Loco",
+    "BP_CrypticTrain_Section_Cart"
+}
+
+-- Initialize empty tables for each class
+for _, class in ipairs(targetClasses) do
+    cachedByClass[class] = {}
+end
+
+-- Time-sliced background scanner: scans exactly ONE target class every 500ms in the background
+-- This completely decouples synchronous GObject memory scans from firing frames, removing all stutters.
+LoopAsync(500, function()
+    pcall(function()
+        local classToScan = targetClasses[currentClassIndex]
+        local found = FindAllOf(classToScan)
+        cachedByClass[classToScan] = found or {}
+        
+        -- Move to the next class for the next tick
+        currentClassIndex = currentClassIndex + 1
+        if currentClassIndex > #targetClasses then
+            currentClassIndex = 1
+        end
+    end)
+    return false -- Keep background timer running indefinitely
+end)
+
 local function findBestTarget(player, pLoc, pRot)
-    local enemies = FindAllOf(ENEMY_CLASS)
-    if not enemies or #enemies == 0 then return nil end
+    local candidates = {}
+    
+    -- Gather all valid actors from the class-keyed cache tables
+    for _, list in pairs(cachedByClass) do
+        for _, actor in ipairs(list) do
+            if actor and actor:IsValid() then
+                table.insert(candidates, actor)
+            end
+        end
+    end
+
+    
+    if #candidates == 0 then return nil end
     
     local bestTarget = nil
     local minDist3D = 999999.0
     
-    for _, enemy in ipairs(enemies) do
-        if enemy and enemy:IsValid() then
-            -- Verify enemy is alive
-            local isAlive = false
+    for _, enemy in ipairs(candidates) do
+        local className = enemy:GetClass():GetFName():ToString()
+        
+        -- Verify target is alive/active
+        local isAlive = false
+        if string.find(className, "BP_BossPoint") then
+            -- Boss points (weak spots) are targetable if they are valid and not hidden
+            local hiddenOk, hidden = pcall(function() return enemy:IsActorHiddenInGame() end)
+            if hiddenOk and not hidden then
+                isAlive = true
+            end
+        elseif string.find(className, "BP_CrypticTrain_Section") then
+            -- Train sections are always targetable while they exist in the level
+            isAlive = true
+        else
+            -- Regular enemies use the health property
             local hpOk, hp = pcall(function() return enemy.health end)
             if hpOk and hp and hp > 0.0 then
                 isAlive = true
             end
-            
-            -- Check if enemy should be completely ignored (allies)
-            local isIgnored = false
-            pcall(function()
-                local className = enemy:GetClass():GetFName():ToString()
-                for _, ignoreName in ipairs(IGNORE_LIST) do
-                    if string.find(className, ignoreName) then
-                        isIgnored = true
-                        break
-                    end
+        end
+        
+        -- Check if enemy should be completely ignored (allies)
+        local isIgnored = false
+        pcall(function()
+            for _, ignoreName in ipairs(IGNORE_LIST) do
+                if string.find(className, ignoreName) then
+                    isIgnored = true
+                    break
                 end
-            end)
-            
-            if isAlive and not isIgnored then
-                local eLoc, _ = getEnemyTargetLocation(enemy)
-                if eLoc and pLoc then
-                    local dx = eLoc.X - pLoc.X
-                    local dy = eLoc.Y - pLoc.Y
-                    local dz = eLoc.Z - pLoc.Z
-                    local dist = math.sqrt(dx*dx + dy*dy)
+            end
+        end)
+        
+
+        if isAlive and not isIgnored then
+            local eLoc, _ = getEnemyTargetLocation(enemy)
+            if eLoc and pLoc then
+                local dx = eLoc.X - pLoc.X
+                local dy = eLoc.Y - pLoc.Y
+                local dz = eLoc.Z - pLoc.Z
+                local dist = math.sqrt(dx*dx + dy*dy)
+                
+                if dist > 10.0 then
+                    -- Calculate 3D distance to the player
+                    local dist3D = math.sqrt(dx*dx + dy*dy + dz*dz)
                     
-                    if dist > 10.0 then
-                        -- Calculate 3D distance to the player
-                        local dist3D = math.sqrt(dx*dx + dy*dy + dz*dz)
-                        
-                        -- Calculate angular distance to player's crosshair
-                        local targetYaw = math.deg(math.atan(dy, dx))
-                        local targetPitch = math.deg(math.atan(dz, dist))
-                        local diffYaw = math.abs(normalizeAngle(targetYaw - pRot.Yaw))
-                        local diffPitch = math.abs(normalizeAngle(targetPitch - pRot.Pitch))
-                        local angleDist = math.sqrt(diffYaw*diffYaw + diffPitch*diffPitch)
-                        
-                        -- Filter to only target enemies within the FOV circle
-                        if angleDist <= MAX_FOV_ANGLE then
-                            -- Out of the enemies in the circle, find the closest to the PLAYER (Distance target)
-                            if dist3D < minDist3D then
-                                minDist3D = dist3D
-                                bestTarget = enemy
-                            end
+                    -- Calculate angular distance to player's crosshair
+                    local targetYaw = math.deg(math.atan(dy, dx))
+                    local targetPitch = math.deg(math.atan(dz, dist))
+                    local diffYaw = math.abs(normalizeAngle(targetYaw - pRot.Yaw))
+                    local diffPitch = math.abs(normalizeAngle(targetPitch - pRot.Pitch))
+                    local angleDist = math.sqrt(diffYaw*diffYaw + diffPitch*diffPitch)
+                    
+                    -- Use a very large FOV limit (75.0 degrees) for train sections
+                    local maxFov = MAX_FOV_ANGLE
+                    if string.find(className, "BP_CrypticTrain_Section") then
+                        maxFov = 75.0
+                    end
+                    
+                    -- Filter to only target enemies within the FOV circle
+                    if angleDist <= maxFov then
+                        -- Out of the enemies in the circle, find the closest to the PLAYER (Distance target)
+                        if dist3D < minDist3D then
+                            minDist3D = dist3D
+                            bestTarget = enemy
                         end
                     end
                 end
@@ -278,15 +400,14 @@ local function findBestTarget(player, pLoc, pRot)
     
     return bestTarget
 end
-
+ 
 -- Cache state to optimize multiple traces in a single frame
 local cachedTarget = nil
 local lastTargetUpdateTime = 0
-
+ 
 local function getBestTarget(player, pLoc, pRot)
     local now = os.clock()
-    -- Query target at most once every 50ms to maintain peak performance
-    -- Also re-query immediately if the cached target becomes invalid (e.g., destroyed)
+    -- Query target at most once every 50ms (candidate evaluation is extremely lightweight now)
     if not cachedTarget or not cachedTarget:IsValid() or (now - lastTargetUpdateTime > 0.05) then
         cachedTarget = findBestTarget(player, pLoc, pRot)
         lastTargetUpdateTime = now
@@ -301,7 +422,12 @@ local function onStartBullet(self, NewOwner, Transform, goThroughEntities, ricoc
     if not isEnabled then return end
     
     local ok, err = pcall(function()
-        local player = NewOwner
+        local player = nil
+        if NewOwner and NewOwner.get then
+            player = NewOwner:get()
+        else
+            player = NewOwner
+        end
         if not player or not player:IsValid() then
             player = resolvePlayer()
         end
@@ -316,8 +442,7 @@ local function onStartBullet(self, NewOwner, Transform, goThroughEntities, ricoc
             if targetLoc then
                 local bullet = self:get()
                 if bullet and bullet:IsValid() then
-                    bullet:K2_SetActorLocation(targetLoc, false, {}, true)
-                    log(string.format("Teleported projectile directly to %s (FOV target)", target:GetClass():GetFName():ToString()))
+                    bullet:K2_SetActorLocation(targetLoc, true, {}, true)
                 end
             end
         end
@@ -349,8 +474,6 @@ local function onItemTrace(self, spreadAngle, staticSpreadAngle, OutHit, LookAt)
             if target and target:IsValid() then
                 local eLoc, eBone = getEnemyTargetLocation(target)
                 if eLoc and pLoc then
-                    log(string.format("[DIAG] playerFireZ=%.1f enemyTargetZ=%.1f target=%s bone=%s", pLoc.Z, eLoc.Z, target:GetClass():GetFName():ToString(), tostring(eBone)))
-                    
                     local dx = eLoc.X - pLoc.X
                     local dy = eLoc.Y - pLoc.Y
                     local dz = eLoc.Z - pLoc.Z
@@ -378,7 +501,6 @@ local function onItemTrace(self, spreadAngle, staticSpreadAngle, OutHit, LookAt)
                     rot.Roll = 0.0
                     
                     overridden = true
-                    log(string.format("Redirected hitscan shot onto %s center", target:GetClass():GetFName():ToString()))
                 end
             end
         end
