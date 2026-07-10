@@ -2,6 +2,20 @@
 
 Far Far West mod: automatically redirects fired projectile and hitscan bullets to hit the head or center of the nearest active enemy within your field of view.
 
+## Requirements
+* **[FarFarWest UE4SS](https://www.nexusmods.com/farfarwest/mods/27)**
+
+## Installation
+1. **Download** the mod files.
+2. **Place** the `MagicBulletMod` folder into your game's UE4SS Mods directory:
+   ```text
+   \Steam\steamapps\common\FarFarWest\FarFarWest\Binaries\Win64\ue4ss\Mods\
+   ```
+3. **Enable** the mod by adding the following line to `mods.txt` (located at `\FarFarWest\Binaries\Win64\ue4ss\Mods\mods.txt`):
+   ```text
+   MagicBulletMod : 1
+   ```
+
 ## How it works
 The mod automatically tracks bullets fired by the player and intercepts their trajectory.
 1. **Dynamic Target Finding**: The mod scans the world for living enemies (`BP_Enemy_C`).
