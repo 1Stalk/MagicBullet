@@ -300,7 +300,7 @@ end
 local function onStartBullet(self, NewOwner, Transform, goThroughEntities, ricochetsLeft, ignoredActors, isRicocheting, damageBonusPercent)
     if not isEnabled then return end
     
-    pcall(function()
+    local ok, err = pcall(function()
         local player = NewOwner
         if not player or not player:IsValid() then
             player = resolvePlayer()
@@ -322,6 +322,9 @@ local function onStartBullet(self, NewOwner, Transform, goThroughEntities, ricoc
             end
         end
     end)
+    if not ok then
+        log("Error in onStartBullet hook: " .. tostring(err))
+    end
 end
 
 -- ============================================================================
@@ -331,7 +334,7 @@ local function onItemTrace(self, spreadAngle, staticSpreadAngle, OutHit, LookAt)
     if not isEnabled then return end
     
     local overridden = false
-    pcall(function()
+    local ok, err = pcall(function()
         local weapon = self:get()
         local player = weapon.OwningPlayer
         if not player or not player:IsValid() then 
@@ -380,6 +383,9 @@ local function onItemTrace(self, spreadAngle, staticSpreadAngle, OutHit, LookAt)
             end
         end
     end)
+    if not ok then
+        log("Error in onItemTrace hook: " .. tostring(err))
+    end
     
     if overridden then
         return true -- Force trace to register as a successful hit
