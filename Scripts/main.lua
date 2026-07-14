@@ -19,7 +19,9 @@ local TARGET_CLASSES = {
     "BP_CrypticTrain_Section_Loco",
     "BP_CrypticTrain_Section_Cart",
     "BP_CrypticSaloon_DestroyablePlanks_C",
-    "BP_CrypticSaloon_DestroyablePlanks"
+    "BP_CrypticSaloon_DestroyablePlanks",
+    "BP_CrypticSphere_C",
+    "BP_CrypticSphere"
 }
 local PLAYER_GUN_Z_OFFSET = 75.0      -- Estimated vertical height of player's gun/camera above feet
 local MAX_FOV_ANGLE = 25.0            -- Maximum angle (degrees) from crosshair to target an enemy
@@ -37,7 +39,8 @@ local FORCE_CENTER_AIM_LIST = {
     "TrainingTarget",
     "BP_BossPoint",
     "BP_CrypticTrain_Section",
-    "BP_CrypticSaloon_DestroyablePlanks"
+    "BP_CrypticSaloon_DestroyablePlanks",
+    "BP_CrypticSphere"
 }
 
 -- Log helper
@@ -181,6 +184,7 @@ local function getActorInfo(actor)
         local isTrainSection = string.find(className, "BP_CrypticTrain_Section") ~= nil
         local isSaloonPlank = string.find(className, "BP_CrypticSaloon_DestroyablePlanks") ~= nil
         local isRaven = string.find(className, "Raven") ~= nil
+        local isCrypticSphere = string.find(className, "BP_CrypticSphere") ~= nil
         
         local forceCenter = false
         for _, name in ipairs(FORCE_CENTER_AIM_LIST) do
@@ -204,6 +208,7 @@ local function getActorInfo(actor)
             isTrainSection = isTrainSection,
             isSaloonPlank = isSaloonPlank,
             isRaven = isRaven,
+            isCrypticSphere = isCrypticSphere,
             forceCenter = forceCenter,
             isIgnored = isIgnored
         }
@@ -378,7 +383,9 @@ local targetClasses = {
     "BP_CrypticTrain_Section_Loco",
     "BP_CrypticTrain_Section_Cart",
     "BP_CrypticSaloon_DestroyablePlanks_C",
-    "BP_CrypticSaloon_DestroyablePlanks"
+    "BP_CrypticSaloon_DestroyablePlanks",
+    "BP_CrypticSphere_C",
+    "BP_CrypticSphere"
 }
 
 -- Initialize empty tables for each class
@@ -433,8 +440,8 @@ local function findBestTarget(player, pLoc, pRot)
                 if hiddenOk and not hidden then
                     isAlive = true
                 end
-            elseif info.isTrainSection or info.isSaloonPlank then
-                -- Train sections and saloon planks are always targetable while they exist in the level
+            elseif info.isTrainSection or info.isSaloonPlank or info.isCrypticSphere then
+                -- Train sections, saloon planks, and cryptic spheres are always targetable while they exist in the level
                 isAlive = true
             else
                 -- Regular enemies use the health property
@@ -653,6 +660,56 @@ LoopAsync(500, function()
 end)
 
 -- ============================================================================
+-- Debug Helper: Dump Nearby Actors
+-- ============================================================================
+local function debugDumpNearbyActors()
+    local player = resolvePlayer()
+    if not player or not player:IsValid() then
+        log("Debug: Player not found!")
+        return
+    end
+    
+    local pLoc = nil
+    pcall(function()
+        pLoc = player:K2_GetActorLocation()
+    end)
+    if not pLoc or not pLoc.X then
+        log("Debug: Player location not found!")
+        return
+    end
+    
+    log(string.format("=== DEBUG: Dumping actors near player (%.1f, %.1f, %.1f) ===", pLoc.X, pLoc.Y, pLoc.Z))
+    
+    local allActors = FindAllOf("Actor")
+    if not allActors then
+        log("Debug: FindAllOf('Actor') returned nil")
+        return
+    end
+    
+    local foundCount = 0
+    for _, actor in ipairs(allActors) do
+        if actor and actor:IsValid() and actor ~= player then
+            local success, aLoc = pcall(function() return actor:K2_GetActorLocation() end)
+            if success and aLoc and aLoc.X then
+                local dx = aLoc.X - pLoc.X
+                local dy = aLoc.Y - pLoc.Y
+                local dz = aLoc.Z - pLoc.Z
+                local dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+                
+                -- Only show actors within 2000 units (20 meters)
+                if dist < 2000.0 then
+                    local className = actor:GetClass():GetFName():ToString()
+                    local fullName = actor:GetFullName()
+                    log(string.format("Dist: %.1f | Class: %s | FullName: %s", dist, className, fullName))
+                    foundCount = foundCount + 1
+                end
+            end
+        end
+    end
+    log(string.format("=== DEBUG: Dump complete. Found %d actors near player ===", foundCount))
+end
+
+-- ============================================================================
 -- Keybinds
 -- ============================================================================
 -- Toggle Helper
@@ -667,7 +724,11 @@ RegisterKeyBind(Key.F6, toggleMod)
 -- Additional Z key
 RegisterKeyBind(Key.Z, toggleMod)
 
+-- Debug Dump F7
+RegisterKeyBind(Key.F7, debugDumpNearbyActors)
+
 -- Side mouse button
 pcall(function() RegisterKeyBind(Key.XBUTTON_TWO, toggleMod) end)
 
 log("Magic Bullet Mod Loaded! Dynamically scanning for weapon/bullet classes...")
+
